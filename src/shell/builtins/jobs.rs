@@ -1,33 +1,26 @@
 use crate::parser::ast::Redirect;
 use crate::shell::builtins::{print_output, BuiltinStatus};
+use crate::shell::state::jobs;
 
 pub fn execute(_args: &[String], stdout: &Redirect) -> BuiltinStatus {
-    let mut registry = crate::shell::state::jobs::jobs_registry().lock().unwrap();
-    let total_jobs = registry.len();
+    let snapshot = jobs::get_all_jobs();
 
-    for (index, job) in registry.iter_mut().enumerate() {
-        if let Ok(Some(_status)) = job.child.try_wait() {
-            job.status = "Done".to_string();
-        }
-
-        let marker = if index == total_jobs - 1 {
-            "+"
-        } else if total_jobs > 1 && index == total_jobs - 2 {
-            "-"
-        } else {
-            " "
-        };
-
-        let display_cmd = if job.status == "Done" {
-            job.command.trim_end_matches(" &")
-        } else {
-            &job.command
-        };
-
-        let output = format!("[{}]{}  {:<24}{}\n", job.id, marker, job.status, display_cmd);
-        print_output(&output, stdout);
+    if snapshot.is_empty() {
+        print_output("No active jobs.\n", stdout);
+        return BuiltinStatus::Handled;
     }
 
-    registry.retain(|job| job.status != "Done");
+    // Header
+    let header = format!("{:<6} {:<8} {:<10} {}\n", "[ID]", "PID", "STATUS", "COMMAND");
+    let separator = format!("{}\n", "-".repeat(header.trim_end_matches('\n').len()));
+    print_output(&header, stdout);
+    print_output(&separator, stdout);
+
+    for (id, pid, command) in &snapshot {
+        let display_cmd = command.trim_end_matches(" &");
+        let row = format!("{:<6} {:<8} {:<10} {}\n", format!("[{}]", id), pid, "Running", display_cmd);
+        print_output(&row, stdout);
+    }
+
     BuiltinStatus::Handled
 }

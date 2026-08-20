@@ -11,6 +11,7 @@ pub mod pwd;
 pub mod type_cmd;
 pub mod complete;
 pub mod jobs;
+pub mod fg;
 pub mod history;
 pub mod declare;
 pub mod purge;
@@ -28,7 +29,7 @@ pub enum BuiltinStatus {
     Exit,
 }
 
-pub const BUILTINS: &[&str] = &["exit", "echo", "type", "pwd", "cd", "complete", "jobs", "history", "declare", "transactions", "undo", "redo", "purge"];
+pub const BUILTINS: &[&str] = &["exit", "echo", "type", "pwd", "cd", "complete", "jobs", "fg", "history", "declare", "transactions", "undo", "redo", "purge"];
 
 pub fn completion_registry() -> &'static Mutex<HashMap<String, String>> {
     static REGISTRY: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
@@ -143,6 +144,7 @@ pub fn execute(command: &str, args: &[String], stdout: &Redirect) -> BuiltinStat
         "type" => type_cmd::execute(args, stdout),
         "complete" => complete::execute(args, stdout),
         "jobs" => jobs::execute(args, stdout),
+        "fg" => fg::execute(args, stdout),
         "history" => history::execute(args, stdout),
         "declare" => declare::execute(args, stdout),
         "transactions" => transactions::execute(args, stdout),

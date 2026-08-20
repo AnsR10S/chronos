@@ -56,3 +56,24 @@ pub fn reap_jobs() {
         registry.retain(|job| job.status != "Done");
     }
 }
+
+/// Returns a point-in-time snapshot of running jobs: (job_id, pid, command).
+/// The registry lock is acquired and released immediately so callers do not
+/// hold it across any blocking operation.
+pub fn get_all_jobs() -> Vec<(usize, u32, String)> {
+    let registry = jobs_registry().lock().unwrap();
+    registry
+        .iter()
+        .map(|j| (j.id, j.child.id(), j.command.clone()))
+        .collect()
+}
+
+/// Removes the job with `job_id` from the registry and returns its Child handle
+/// so the caller can bring it to the foreground and wait on it without holding
+/// the registry lock during the blocking wait.
+pub fn take_job(job_id: usize) -> Option<std::process::Child> {
+    let mut registry = jobs_registry().lock().unwrap();
+    let pos = registry.iter().position(|j| j.id == job_id)?;
+    let job = registry.remove(pos);
+    Some(job.child)
+}

@@ -140,8 +140,12 @@ pub fn start() {
                     break;
                 }
             },
-            Err(ReadlineError::Interrupted) | Err(ReadlineError::Eof) => {
+            Err(ReadlineError::Eof) => {
                 break;
+            },
+            Err(ReadlineError::Interrupted) => {
+                println!("^C");
+                continue;
             },
             Err(err) => {
                 println!("Error: {:?}", err);

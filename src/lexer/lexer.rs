@@ -65,12 +65,9 @@ pub fn tokenize(input: &str) -> Vec<String> {
 mod tests {
     use super::tokenize;
 
-    // Helper to concisely create string vectors
     macro_rules! svec {
         ($($x:expr),*) => (vec![$($x.to_string()),*]);
     }
-
-    // --- LEXER TESTS ---
 
     #[test]
     fn test_simple_command() {
@@ -176,7 +173,6 @@ mod tests {
 
     #[test]
     fn test_redirect_stderr_append_known_bug() {
-        // Known bug: "cmd 2>> err" produces ["cmd", "2>", ">", "err"]
         assert_eq!(tokenize("cmd 2>> err"), svec!["cmd", "2>", ">", "err"]);
     }
 
@@ -227,8 +223,6 @@ mod tests {
     fn test_redirect_no_space() {
         assert_eq!(tokenize("echo>file"), svec!["echo", ">", "file"]);
     }
-
-    // --- SECURITY-RELEVANT LEXER TESTS ---
 
     #[test]
     fn test_security_metachar_in_single_quotes() {

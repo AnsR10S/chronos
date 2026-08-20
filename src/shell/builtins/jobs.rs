@@ -10,7 +10,6 @@ pub fn execute(_args: &[String], stdout: &Redirect) -> BuiltinStatus {
         return BuiltinStatus::Handled;
     }
 
-    // Header
     let header = format!("{:<6} {:<8} {:<10} {}\n", "[ID]", "PID", "STATUS", "COMMAND");
     let separator = format!("{}\n", "-".repeat(header.trim_end_matches('\n').len()));
     print_output(&header, stdout);

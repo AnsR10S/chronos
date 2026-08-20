@@ -1,7 +1,7 @@
 use crate::parser::ast::{Command, Redirect};
 use serde::{Serialize, Deserialize};
 
-#[derive(Debug, PartialEq, Clone, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Clone, Serialize, Deserialize)]
 pub enum RiskLevel {
     Safe,
     ShellStateChange,
@@ -178,6 +178,70 @@ pub fn analyze_command(cmd: &Command) -> RiskAssessment {
     assessment
 }
 
+use crate::parser::ast::AstNode;
+
+pub fn analyze_ast(node: &AstNode) -> RiskAssessment {
+    match node {
+        AstNode::SimpleCommand(cmd) => analyze_command(cmd),
+
+        AstNode::Pipeline(cmds) => {
+            // Evaluate every stage
+            let assessments: Vec<RiskAssessment> =
+                cmds.iter().map(analyze_command).collect();
+            aggregate(assessments)
+        }
+
+        AstNode::LogicalOp { left, right, .. } => {
+            // Both branches are evaluated — worst-case aggregation.
+            let left_a  = analyze_ast(left);
+            let right_a = analyze_ast(right);
+            aggregate(vec![left_a, right_a])
+        }
+    }
+}
+
+// Folds a non-empty list of `RiskAssessment`s into one worst-case assessment.
+fn aggregate(assessments: Vec<RiskAssessment>) -> RiskAssessment {
+    // Start from the first element to avoid fabricating a dummy baseline.
+    let mut iter = assessments.into_iter();
+    let first = iter.next().expect("aggregate called with empty list");
+
+    let mut level      = first.level;
+    let mut score      = first.score;
+    let mut confidence = first.confidence;
+    let mut reasons    = first.reasons;
+    let mut effects    = first.effects;
+
+    for a in iter {
+        // Highest level wins.
+        if a.level > level {
+            level = a.level;
+        }
+        // Highest score wins.
+        if a.score > score {
+            score = a.score;
+        }
+        // Lowest confidence wins (most pessimistic).
+        if a.confidence < confidence {
+            confidence = a.confidence;
+        }
+        // Union of reasons (no duplicates).
+        for r in a.reasons {
+            if !reasons.contains(&r) {
+                reasons.push(r);
+            }
+        }
+        // Union of effects (no duplicates).
+        for e in a.effects {
+            if !effects.contains(&e) {
+                effects.push(e);
+            }
+        }
+    }
+
+    RiskAssessment { level, score, reasons, effects, confidence }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -208,8 +272,6 @@ mod tests {
         assert_eq!(analyze_command(&make_cmd("unknown", vec![], Redirect::None)).level, RiskLevel::Unknown);
         assert_eq!(analyze_command(&make_cmd("./script.sh", vec![], Redirect::None)).level, RiskLevel::Unknown);
     }
-
-    // --- Score value tests ---
 
     #[test]
     fn test_safe_command_score_zero() {
@@ -248,8 +310,6 @@ mod tests {
         assert_eq!(a.score, 50);
     }
 
-    // --- Confidence tests ---
-
     #[test]
     fn test_unknown_command_low_confidence() {
         let a = analyze_command(&make_cmd("./random_script", vec![], Redirect::None));
@@ -261,8 +321,6 @@ mod tests {
         let a = analyze_command(&make_cmd("echo", vec!["hi"], Redirect::None));
         assert!((a.confidence - 1.0).abs() < f32::EPSILON);
     }
-
-    // --- Redirection escalation tests ---
 
     #[test]
     fn test_stdout_overwrite_escalates_safe() {
@@ -288,8 +346,6 @@ mod tests {
         let a = analyze_command(&cmd);
         assert_eq!(a.level, RiskLevel::StateChanging);
     }
-
-    // --- Flag detection tests ---
 
     #[test]
     fn test_recursive_flag_escalates_rm() {
@@ -317,8 +373,6 @@ mod tests {
         assert_eq!(a.level, RiskLevel::VeryHigh);
     }
 
-    // --- Wildcard tests ---
-
     #[test]
     fn test_wildcard_increases_score() {
         let base = analyze_command(&make_cmd("rm", vec!["file"], Redirect::None));
@@ -334,8 +388,6 @@ mod tests {
         assert!(wild.confidence < base.confidence);
     }
 
-    // --- Root directory tests ---
-
     #[test]
     fn test_root_directory_maxes_score() {
         let a = analyze_command(&make_cmd("rm", vec!["-rf", "/"], Redirect::None));
@@ -350,8 +402,6 @@ mod tests {
         assert_eq!(a.score, 100);
     }
 
-    // --- Network command tests ---
-
     #[test]
     fn test_network_command_classification() {
         for cmd_name in &["ping", "curl", "wget"] {
@@ -360,8 +410,6 @@ mod tests {
             assert!(a.effects.contains(&Effect::NetworkActivity));
         }
     }
-
-    // --- Effects tests ---
 
     #[test]
     fn test_safe_command_readonly_effect() {
@@ -388,15 +436,11 @@ mod tests {
         assert!(a.effects.contains(&Effect::FilesystemModify));
     }
 
-    // --- Score clamping ---
-
     #[test]
     fn test_score_never_exceeds_100() {
         let a = analyze_command(&make_cmd("rm", vec!["-rf", "/", "*", "-f"], Redirect::Overwrite("x".into())));
         assert!(a.score <= 100, "Score {} exceeded 100", a.score);
     }
-
-    // --- All read-only commands ---
 
     #[test]
     fn test_all_safe_commands() {
@@ -405,8 +449,6 @@ mod tests {
             assert_eq!(a.level, RiskLevel::Safe, "Expected Safe for '{}'", name);
         }
     }
-
-    // --- All shell-state commands ---
 
     #[test]
     fn test_all_shell_state_commands() {

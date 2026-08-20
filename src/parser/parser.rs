@@ -40,6 +40,88 @@ pub fn parse(tokens: Vec<String>) -> Option<Command> {
     })
 }
 
+pub use parse as parse_single_command;
+
+use crate::parser::ast::{AstNode, Operator};
+
+// Entry point: converts a flat token stream into a recursive `AstNode` tree.
+pub fn parse_ast(tokens: Vec<String>) -> Option<AstNode> {
+    if tokens.is_empty() {
+        return None;
+    }
+    parse_semi(&tokens)
+}
+
+// Level 0 (lowest): splits on `;`
+fn parse_semi(tokens: &[String]) -> Option<AstNode> {
+    split_on(tokens, &[";"], |op_str| match op_str {
+        ";" => Operator::Semi,
+        _   => unreachable!(),
+    }, parse_or)
+}
+
+// Level 1: splits on `||`
+fn parse_or(tokens: &[String]) -> Option<AstNode> {
+    split_on(tokens, &["||"], |_| Operator::Or, parse_and)
+}
+
+// Level 2: splits on `&&`
+fn parse_and(tokens: &[String]) -> Option<AstNode> {
+    split_on(tokens, &["&&"], |_| Operator::And, parse_pipe)
+}
+
+// Level 3 (highest): splits on `|` but not `||`.
+fn parse_pipe(tokens: &[String]) -> Option<AstNode> {
+    // Collect segment indices separated by bare `|` (not `||`).
+    let mut segments: Vec<&[String]> = Vec::new();
+    let mut start = 0;
+
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = tokens[i].as_str();
+        if tok == "|" {
+            segments.push(&tokens[start..i]);
+            start = i + 1;
+        }
+        i += 1;
+    }
+    segments.push(&tokens[start..]);
+
+    if segments.len() > 1 {
+        let cmds: Vec<Command> = segments
+            .into_iter()
+            .filter_map(|seg| parse_single_command(seg.to_vec()))
+            .collect();
+        if cmds.is_empty() { None } else { Some(AstNode::Pipeline(cmds)) }
+    } else {
+        parse_single_command(tokens.to_vec()).map(AstNode::SimpleCommand)
+    }
+}
+
+fn split_on<F, G>(
+    tokens:     &[String],
+    operators:  &[&str],
+    make_op:    F,
+    next_level: G,
+) -> Option<AstNode>
+where
+    F: Fn(&str) -> Operator,
+    G: Fn(&[String]) -> Option<AstNode>,
+{
+    for i in (0..tokens.len()).rev() {
+        if operators.contains(&tokens[i].as_str()) {
+            let left  = split_on(&tokens[..i],     operators, &make_op, &next_level)?;
+            let right = next_level(&tokens[i + 1..])?;
+            return Some(AstNode::LogicalOp {
+                left:  Box::new(left),
+                op:    make_op(&tokens[i]),
+                right: Box::new(right),
+            });
+        }
+    }
+    next_level(tokens)
+}
+
 #[cfg(test)]
 mod tests {
     use super::parse;

@@ -52,18 +52,18 @@ pub fn parse_ast(tokens: Vec<String>) -> Option<AstNode> {
 }
 
 fn parse_semi(tokens: &[String]) -> Option<AstNode> {
-    split_on(tokens, &[";"], |op_str| match op_str {
+    split_on(tokens, &[";"], &|op_str| match op_str {
         ";" => Operator::Semi,
         _   => unreachable!(),
-    }, parse_or)
+    }, &parse_or)
 }
 
 fn parse_or(tokens: &[String]) -> Option<AstNode> {
-    split_on(tokens, &["||"], |_| Operator::Or, parse_and)
+    split_on(tokens, &["||"], &|_| Operator::Or, &parse_and)
 }
 
 fn parse_and(tokens: &[String]) -> Option<AstNode> {
-    split_on(tokens, &["&&"], |_| Operator::And, parse_pipe)
+    split_on(tokens, &["&&"], &|_| Operator::And, &parse_pipe)
 }
 
 fn parse_pipe(tokens: &[String]) -> Option<AstNode> {
@@ -92,23 +92,20 @@ fn parse_pipe(tokens: &[String]) -> Option<AstNode> {
     }
 }
 
-fn split_on<F, G>(
-    tokens:     &[String],
-    operators:  &[&str],
-    make_op:    F,
-    next_level: G,
-) -> Option<AstNode>
-where
-    F: Fn(&str) -> Operator,
-    G: Fn(&[String]) -> Option<AstNode>,
-{
+// Fixed: Using &dyn Fn prevents generic type recursion overflow
+fn split_on(
+    tokens: &[String],
+    operators: &[&str],
+    make_op: &dyn Fn(&str) -> Operator,
+    next_level: &dyn Fn(&[String]) -> Option<AstNode>,
+) -> Option<AstNode> {
     for i in (0..tokens.len()).rev() {
         if operators.contains(&tokens[i].as_str()) {
-            let left  = split_on(&tokens[..i],     operators, &make_op, &next_level)?;
+            let left  = split_on(&tokens[..i], operators, make_op, next_level)?;
             let right = next_level(&tokens[i + 1..])?;
             return Some(AstNode::LogicalOp {
-                left:  Box::new(left),
-                op:    make_op(&tokens[i]),
+                left: Box::new(left),
+                op: make_op(&tokens[i]),
                 right: Box::new(right),
             });
         }

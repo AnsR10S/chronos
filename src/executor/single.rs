@@ -82,7 +82,6 @@ fn track_ast_targets(node: &AstNode) -> Vec<FsTarget> {
     }
 }
 
-// Returns (execution_success, should_exit).
 fn execute_node(node: &AstNode, is_background: bool) -> (bool, bool) {
     match node {
         AstNode::SimpleCommand(cmd) => {
@@ -181,7 +180,6 @@ fn execute_node(node: &AstNode, is_background: bool) -> (bool, bool) {
                 }
             }
 
-            // Reap all but the last; the last child's status is the pipeline's.
             let last = children.pop().unwrap();
             for mut c in children { let _ = c.wait(); }
             match last.wait_with_output() {
@@ -206,7 +204,6 @@ pub fn execute(chunk: Vec<String>) -> bool {
     if let Some(mut parsed_node) = parser::parse_ast(chunk.clone()) {
         let mut is_background = false;
 
-        // Check if the very last command in the tree ends with "&" and pop it.
         let needs_bg_strip = match &parsed_node {
             AstNode::SimpleCommand(cmd) => cmd.args.last().map(|s| s.as_str()) == Some("&"),
             AstNode::Pipeline(cmds) => cmds.last().and_then(|c| c.args.last()).map(|s| s.as_str()) == Some("&"),

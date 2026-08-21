@@ -92,7 +92,6 @@ fn parse_pipe(tokens: &[String]) -> Option<AstNode> {
     }
 }
 
-// Fixed: Using &dyn Fn prevents generic type recursion overflow
 fn split_on(
     tokens: &[String],
     operators: &[&str],

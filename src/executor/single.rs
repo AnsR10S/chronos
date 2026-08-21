@@ -1,14 +1,13 @@
 use crate::parser::parser;
-use crate::parser::ast::{AstNode, Operator, Redirect};
-use crate::shell::builtins::{self, BuiltinStatus, BUILTINS};
-use crate::executor::process;
+use crate::parser::ast::{AstNode, Operator};
+use crate::shell::builtins::{self, BUILTINS};
 use crate::executor::expand::expand_args;
 use crate::chronos::risk::analyzer::{analyze_ast, RiskLevel};
 use crate::chronos::state::tracker::{track_targets, FsTarget};
 use crate::chronos::transaction::manager::{Transaction, TransactionStatus, record_transaction};
-use std::fs::{File, OpenOptions};
+use crate::chronos::middleware::context::ExecutionContext;
+use crate::chronos::middleware::policy::{self, Decision};
 use std::io::{self, Write};
-use std::process::Stdio;
 
 pub fn is_builtin(cmd: &str) -> bool {
     BUILTINS.contains(&cmd)
@@ -82,52 +81,19 @@ fn track_ast_targets(node: &AstNode) -> Vec<FsTarget> {
     }
 }
 
+fn ast_last_cmd_name(node: &AstNode) -> Option<&str> {
+    match node {
+        AstNode::SimpleCommand(cmd) => Some(&cmd.name),
+        AstNode::Pipeline(cmds) => cmds.last().map(|c| c.name.as_str()),
+        AstNode::LogicalOp { right, .. } => ast_last_cmd_name(right),
+    }
+}
+
 fn execute_node(node: &AstNode, is_background: bool) -> (bool, bool) {
     match node {
         AstNode::SimpleCommand(cmd) => {
-            match &cmd.stdout {
-                Redirect::None => {}
-                Redirect::Overwrite(path) => { let _ = File::create(path); }
-                Redirect::Append(path) => { let _ = OpenOptions::new().create(true).append(true).open(path); }
-            }
-            match &cmd.stderr {
-                Redirect::None => {}
-                Redirect::Overwrite(path) => { let _ = File::create(path); }
-                Redirect::Append(path) => { let _ = OpenOptions::new().create(true).append(true).open(path); }
-            }
-
-            let status = builtins::execute(&cmd.name, &cmd.args, &cmd.stdout);
-
-            if status == BuiltinStatus::Exit {
-                return (true, true);
-            }
-
-            if status == BuiltinStatus::NotHandled {
-                if builtins::find_executable(&cmd.name).is_some() {
-                    let success = if is_background {
-                        process::run_background(&cmd.name, &cmd.args, &cmd.stdout, &cmd.stderr)
-                    } else {
-                        process::run_external(&cmd.name, &cmd.args, &cmd.stdout, &cmd.stderr)
-                    };
-                    return (success, false);
-                } else {
-                    let error_msg = format!("{}: command not found\n", cmd.name);
-                    match &cmd.stderr {
-                        Redirect::None => eprint!("{}", error_msg),
-                        Redirect::Overwrite(path) => {
-                            if let Ok(mut f) = File::create(path) { let _ = f.write_all(error_msg.as_bytes()); }
-                        }
-                        Redirect::Append(path) => {
-                            if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) { let _ = f.write_all(error_msg.as_bytes()); }
-                        }
-                    }
-                    return (false, false);
-                }
-            }
-
-            (true, false)
+            crate::executor::command::execute_simple(cmd, is_background)
         }
-
         AstNode::LogicalOp { left, op, right } => {
             let (left_ok, exit) = execute_node(left, is_background);
             if exit { return (left_ok, true); }
@@ -144,57 +110,9 @@ fn execute_node(node: &AstNode, is_background: bool) -> (bool, bool) {
                 (left_ok, false)
             }
         }
-
         AstNode::Pipeline(cmds) => {
-            if cmds.is_empty() { return (false, false); }
-            if cmds.len() == 1 {
-                return execute_node(&AstNode::SimpleCommand(cmds[0].clone()), is_background);
-            }
-
-            let mut children: Vec<std::process::Child> = Vec::new();
-            let mut prev_stdout: Option<std::process::ChildStdout> = None;
-
-            for (i, cmd) in cmds.iter().enumerate() {
-                let is_last = i == cmds.len() - 1;
-                let mut proc = std::process::Command::new(&cmd.name);
-                proc.args(&cmd.args);
-
-                if let Some(pipe_in) = prev_stdout.take() {
-                    proc.stdin(Stdio::from(pipe_in));
-                }
-
-                if !is_last {
-                    proc.stdout(Stdio::piped());
-                }
-
-                match proc.spawn() {
-                    Ok(mut child) => {
-                        prev_stdout = child.stdout.take();
-                        children.push(child);
-                    }
-                    Err(e) => {
-                        eprintln!("{}: {}", cmd.name, e);
-                        for mut c in children { let _ = c.kill(); let _ = c.wait(); }
-                        return (false, false);
-                    }
-                }
-            }
-
-            let last = children.pop().unwrap();
-            for mut c in children { let _ = c.wait(); }
-            match last.wait_with_output() {
-                Ok(out) => (out.status.success(), false),
-                Err(e) => { eprintln!("pipeline wait: {}", e); (false, false) }
-            }
+            crate::executor::pipeline::execute_pipeline(cmds, is_background)
         }
-    }
-}
-
-fn ast_last_cmd_name(node: &AstNode) -> Option<&str> {
-    match node {
-        AstNode::SimpleCommand(cmd) => Some(&cmd.name),
-        AstNode::Pipeline(cmds) => cmds.last().map(|c| c.name.as_str()),
-        AstNode::LogicalOp { right, .. } => ast_last_cmd_name(right),
     }
 }
 
@@ -263,74 +181,29 @@ pub fn execute(chunk: Vec<String>) -> bool {
             }
         }
 
-        if !is_meta_command && (assessment.level == RiskLevel::Unknown || assessment.level == RiskLevel::VeryHigh) {
-            let is_loading = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-            let loading_clone = is_loading.clone();
+        let ctx = ExecutionContext {
+            command_line: command_line.clone(),
+            ast: parsed_node.clone(),
+            risk: assessment.clone(),
+            targets: targets.clone(),
+            is_meta_command,
+        };
 
-            let spinner = std::thread::spawn(move || {
-                let frames = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
-                let mut i = 0;
-                while loading_clone.load(std::sync::atomic::Ordering::Relaxed) {
-                    print!("\r[CHRONOS] \x1b[35mConsulting AI Semantic Layer... {}\x1b[0m", frames[i]);
-                    let _ = io::stdout().flush();
-                    i = (i + 1) % frames.len();
-                    std::thread::sleep(std::time::Duration::from_millis(80));
-                }
-                print!("\r\x1b[2K");
+        match policy::evaluate(&ctx) {
+            Decision::Block => {
+                return false;
+            }
+            Decision::Escalate => {
+                print!("[CHRONOS] \x1b[33mAI Escalate / Very High Risk. Proceed with execution? [y/N]: \x1b[0m");
                 let _ = io::stdout().flush();
-            });
-
-            let rt = crate::chronos::ai::client::ASYNC_RUNTIME.get_or_init(|| tokio::runtime::Runtime::new().unwrap());
-            let ai_result = rt.block_on(crate::chronos::ai::client::analyze_command(&command_line, &assessment, &targets));
-
-            is_loading.store(false, std::sync::atomic::Ordering::Relaxed);
-            let _ = spinner.join();
-
-            match ai_result {
-                Ok(ai_response) => {
-                    println!("\n┌──────────────── \x1b[1mAI SEMANTIC ANALYSIS\x1b[0m ────────────────┐");
-                    println!("│ \x1b[36mIntent:\x1b[0m {}", ai_response.intent);
-                    println!("│ \x1b[36mExplanation:\x1b[0m {}", ai_response.explanation);
-                    println!("│ \x1b[36mRecommendation:\x1b[0m {:?}", ai_response.recommendation);
-                    println!("└──────────────────────────────────────────────────────┘\n");
-
-                    if ai_response.recommendation == crate::chronos::ai::client::AIRecommendation::Block {
-                        println!("[CHRONOS] \x1b[31mCommand blocked by AI Semantic Layer recommendation.\x1b[0m");
-                        return false;
-                    }
-
-                    if ai_response.recommendation == crate::chronos::ai::client::AIRecommendation::Escalate
-                        || assessment.level == RiskLevel::VeryHigh
-                    {
-                        print!("[CHRONOS] \x1b[33mAI Escalate / Very High Risk. Proceed with execution? [y/N]: \x1b[0m");
-                        let _ = io::stdout().flush();
-                        let mut input = String::new();
-                        io::stdin().read_line(&mut input).unwrap();
-
-                        if !input.trim().eq_ignore_ascii_case("y") {
-                            println!("[CHRONOS] Command blocked by user.");
-                            return false;
-                        }
-                    }
-                }
-                Err(e) => {
-                    println!("[CHRONOS] \x1b[31m⚠ AI Analysis Failed (Timeout/Network): {}\x1b[0m", e);
-
-                    if assessment.level == RiskLevel::VeryHigh {
-                        println!("[CHRONOS] \x1b[31mPOLICY: Fail-Closed. Very High risk commands are blocked when AI is unavailable.\x1b[0m");
-                        return false;
-                    } else {
-                        print!("[CHRONOS] \x1b[33mPOLICY: Escalate. Unknown command with no AI guidance. Proceed? [y/N]: \x1b[0m");
-                        let _ = io::stdout().flush();
-                        let mut input = String::new();
-                        io::stdin().read_line(&mut input).unwrap();
-                        if !input.trim().eq_ignore_ascii_case("y") {
-                            println!("[CHRONOS] Command blocked by user.");
-                            return false;
-                        }
-                    }
+                let mut input = String::new();
+                io::stdin().read_line(&mut input).unwrap();
+                if !input.trim().eq_ignore_ascii_case("y") {
+                    println!("[CHRONOS] Command blocked by user.");
+                    return false;
                 }
             }
+            Decision::Allow => {}
         }
 
         let active_tx = if !is_meta_command {
@@ -346,7 +219,6 @@ pub fn execute(chunk: Vec<String>) -> bool {
                     eprintln!("[CHRONOS] \x1b[31m⚠ CRITICAL: Failed to create snapshot: {}\x1b[0m", e);
                     tx.transition_to(TransactionStatus::Failed);
                     record_transaction(tx);
-
                     println!("[CHRONOS] \x1b[31mCommand aborted to preserve system safety.\x1b[0m");
                     return false;
                 } else {

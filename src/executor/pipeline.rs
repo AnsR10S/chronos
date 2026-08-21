@@ -66,3 +66,49 @@ pub fn execute(pipe_chunks: Vec<Vec<String>>) -> bool {
 
     false
 }
+
+use crate::parser::ast::Command as AstCommand;
+
+pub fn execute_pipeline(cmds: &[AstCommand], is_background: bool) -> (bool, bool) {
+    if cmds.is_empty() { return (false, false); }
+
+    if cmds.len() == 1 {
+        return crate::executor::command::execute_simple(&cmds[0], is_background);
+    }
+
+    let mut children: Vec<std::process::Child> = Vec::new();
+    let mut prev_stdout: Option<std::process::ChildStdout> = None;
+
+    for (i, cmd) in cmds.iter().enumerate() {
+        let is_last = i == cmds.len() - 1;
+        let mut proc = std::process::Command::new(&cmd.name);
+        proc.args(&cmd.args);
+
+        if let Some(pipe_in) = prev_stdout.take() {
+            proc.stdin(Stdio::from(pipe_in));
+        }
+
+        if !is_last {
+            proc.stdout(Stdio::piped());
+        }
+
+        match proc.spawn() {
+            Ok(mut child) => {
+                prev_stdout = child.stdout.take();
+                children.push(child);
+            }
+            Err(e) => {
+                eprintln!("{}: {}", cmd.name, e);
+                for mut c in children { let _ = c.kill(); let _ = c.wait(); }
+                return (false, false);
+            }
+        }
+    }
+
+    let last = children.pop().unwrap();
+    for mut c in children { let _ = c.wait(); }
+    match last.wait_with_output() {
+        Ok(out) => (out.status.success(), false),
+        Err(e) => { eprintln!("pipeline wait: {}", e); (false, false) }
+    }
+}

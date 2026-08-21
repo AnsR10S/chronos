@@ -1,12 +1,12 @@
 use crate::parser::parser;
-use crate::parser::ast::{AstNode, Operator};
+use crate::parser::ast::AstNode;
 use crate::shell::builtins::{self, BUILTINS};
-use crate::executor::expand::expand_args;
 use crate::chronos::risk::analyzer::{analyze_ast, RiskLevel};
-use crate::chronos::state::tracker::{track_targets, FsTarget};
 use crate::chronos::transaction::manager::{Transaction, TransactionStatus, record_transaction};
 use crate::chronos::middleware::context::ExecutionContext;
 use crate::chronos::middleware::policy::{self, Decision};
+use crate::executor::ast_utils::*;
+use crate::executor::dispatch;
 use std::io::{self, Write};
 
 pub fn is_builtin(cmd: &str) -> bool {
@@ -49,70 +49,6 @@ pub fn capture_builtin(command: &str, args: &[String]) -> String {
             out
         }
         _ => String::new()
-    }
-}
-
-fn expand_ast_args(node: &mut AstNode) {
-    match node {
-        AstNode::SimpleCommand(cmd) => {
-            cmd.args = expand_args(&cmd.args);
-        }
-        AstNode::Pipeline(cmds) => {
-            for cmd in cmds.iter_mut() {
-                cmd.args = expand_args(&cmd.args);
-            }
-        }
-        AstNode::LogicalOp { left, right, .. } => {
-            expand_ast_args(left);
-            expand_ast_args(right);
-        }
-    }
-}
-
-fn track_ast_targets(node: &AstNode) -> Vec<FsTarget> {
-    match node {
-        AstNode::SimpleCommand(cmd) => track_targets(cmd),
-        AstNode::Pipeline(cmds) => cmds.iter().flat_map(track_targets).collect(),
-        AstNode::LogicalOp { left, right, .. } => {
-            let mut v = track_ast_targets(left);
-            v.extend(track_ast_targets(right));
-            v
-        }
-    }
-}
-
-fn ast_last_cmd_name(node: &AstNode) -> Option<&str> {
-    match node {
-        AstNode::SimpleCommand(cmd) => Some(&cmd.name),
-        AstNode::Pipeline(cmds) => cmds.last().map(|c| c.name.as_str()),
-        AstNode::LogicalOp { right, .. } => ast_last_cmd_name(right),
-    }
-}
-
-fn execute_node(node: &AstNode, is_background: bool) -> (bool, bool) {
-    match node {
-        AstNode::SimpleCommand(cmd) => {
-            crate::executor::command::execute_simple(cmd, is_background)
-        }
-        AstNode::LogicalOp { left, op, right } => {
-            let (left_ok, exit) = execute_node(left, is_background);
-            if exit { return (left_ok, true); }
-
-            let run_right = match op {
-                Operator::And  => left_ok,
-                Operator::Or   => !left_ok,
-                Operator::Semi => true,
-            };
-
-            if run_right {
-                execute_node(right, is_background)
-            } else {
-                (left_ok, false)
-            }
-        }
-        AstNode::Pipeline(cmds) => {
-            crate::executor::pipeline::execute_pipeline(cmds, is_background)
-        }
     }
 }
 
@@ -233,7 +169,7 @@ pub fn execute(chunk: Vec<String>) -> bool {
             None
         };
 
-        let (execution_success, should_exit) = execute_node(&parsed_node, is_background);
+        let (execution_success, should_exit) = dispatch::execute_node(&parsed_node, is_background);
 
         if let Some(mut tx) = active_tx {
             if execution_success {

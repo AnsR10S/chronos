@@ -185,14 +185,12 @@ pub fn analyze_ast(node: &AstNode) -> RiskAssessment {
         AstNode::SimpleCommand(cmd) => analyze_command(cmd),
 
         AstNode::Pipeline(cmds) => {
-            // Evaluate every stage
             let assessments: Vec<RiskAssessment> =
                 cmds.iter().map(analyze_command).collect();
             aggregate(assessments)
         }
 
         AstNode::LogicalOp { left, right, .. } => {
-            // Both branches are evaluated — worst-case aggregation.
             let left_a  = analyze_ast(left);
             let right_a = analyze_ast(right);
             aggregate(vec![left_a, right_a])
@@ -200,9 +198,7 @@ pub fn analyze_ast(node: &AstNode) -> RiskAssessment {
     }
 }
 
-// Folds a non-empty list of `RiskAssessment`s into one worst-case assessment.
 fn aggregate(assessments: Vec<RiskAssessment>) -> RiskAssessment {
-    // Start from the first element to avoid fabricating a dummy baseline.
     let mut iter = assessments.into_iter();
     let first = iter.next().expect("aggregate called with empty list");
 
@@ -213,25 +209,20 @@ fn aggregate(assessments: Vec<RiskAssessment>) -> RiskAssessment {
     let mut effects    = first.effects;
 
     for a in iter {
-        // Highest level wins.
         if a.level > level {
             level = a.level;
         }
-        // Highest score wins.
         if a.score > score {
             score = a.score;
         }
-        // Lowest confidence wins (most pessimistic).
         if a.confidence < confidence {
             confidence = a.confidence;
         }
-        // Union of reasons (no duplicates).
         for r in a.reasons {
             if !reasons.contains(&r) {
                 reasons.push(r);
             }
         }
-        // Union of effects (no duplicates).
         for e in a.effects {
             if !effects.contains(&e) {
                 effects.push(e);

@@ -1,13 +1,14 @@
 use crate::parser::parser;
-use crate::parser::ast::Redirect;
+use crate::parser::ast::{AstNode, Operator, Redirect};
 use crate::shell::builtins::{self, BuiltinStatus, BUILTINS};
 use crate::executor::process;
 use crate::executor::expand::expand_args;
-use crate::chronos::risk::analyzer::{analyze_command, RiskLevel};
-use crate::chronos::state::tracker::track_targets;
+use crate::chronos::risk::analyzer::{analyze_ast, RiskLevel};
+use crate::chronos::state::tracker::{track_targets, FsTarget};
 use crate::chronos::transaction::manager::{Transaction, TransactionStatus, record_transaction};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
+use std::process::Stdio;
 
 pub fn is_builtin(cmd: &str) -> bool {
     BUILTINS.contains(&cmd)
@@ -52,31 +53,190 @@ pub fn capture_builtin(command: &str, args: &[String]) -> String {
     }
 }
 
+fn expand_ast_args(node: &mut AstNode) {
+    match node {
+        AstNode::SimpleCommand(cmd) => {
+            cmd.args = expand_args(&cmd.args);
+        }
+        AstNode::Pipeline(cmds) => {
+            for cmd in cmds.iter_mut() {
+                cmd.args = expand_args(&cmd.args);
+            }
+        }
+        AstNode::LogicalOp { left, right, .. } => {
+            expand_ast_args(left);
+            expand_ast_args(right);
+        }
+    }
+}
+
+fn track_ast_targets(node: &AstNode) -> Vec<FsTarget> {
+    match node {
+        AstNode::SimpleCommand(cmd) => track_targets(cmd),
+        AstNode::Pipeline(cmds) => cmds.iter().flat_map(track_targets).collect(),
+        AstNode::LogicalOp { left, right, .. } => {
+            let mut v = track_ast_targets(left);
+            v.extend(track_ast_targets(right));
+            v
+        }
+    }
+}
+
+// Returns (execution_success, should_exit).
+fn execute_node(node: &AstNode, is_background: bool) -> (bool, bool) {
+    match node {
+        AstNode::SimpleCommand(cmd) => {
+            match &cmd.stdout {
+                Redirect::None => {}
+                Redirect::Overwrite(path) => { let _ = File::create(path); }
+                Redirect::Append(path) => { let _ = OpenOptions::new().create(true).append(true).open(path); }
+            }
+            match &cmd.stderr {
+                Redirect::None => {}
+                Redirect::Overwrite(path) => { let _ = File::create(path); }
+                Redirect::Append(path) => { let _ = OpenOptions::new().create(true).append(true).open(path); }
+            }
+
+            let status = builtins::execute(&cmd.name, &cmd.args, &cmd.stdout);
+
+            if status == BuiltinStatus::Exit {
+                return (true, true);
+            }
+
+            if status == BuiltinStatus::NotHandled {
+                if builtins::find_executable(&cmd.name).is_some() {
+                    let success = if is_background {
+                        process::run_background(&cmd.name, &cmd.args, &cmd.stdout, &cmd.stderr)
+                    } else {
+                        process::run_external(&cmd.name, &cmd.args, &cmd.stdout, &cmd.stderr)
+                    };
+                    return (success, false);
+                } else {
+                    let error_msg = format!("{}: command not found\n", cmd.name);
+                    match &cmd.stderr {
+                        Redirect::None => eprint!("{}", error_msg),
+                        Redirect::Overwrite(path) => {
+                            if let Ok(mut f) = File::create(path) { let _ = f.write_all(error_msg.as_bytes()); }
+                        }
+                        Redirect::Append(path) => {
+                            if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) { let _ = f.write_all(error_msg.as_bytes()); }
+                        }
+                    }
+                    return (false, false);
+                }
+            }
+
+            (true, false)
+        }
+
+        AstNode::LogicalOp { left, op, right } => {
+            let (left_ok, exit) = execute_node(left, is_background);
+            if exit { return (left_ok, true); }
+
+            let run_right = match op {
+                Operator::And  => left_ok,
+                Operator::Or   => !left_ok,
+                Operator::Semi => true,
+            };
+
+            if run_right {
+                execute_node(right, is_background)
+            } else {
+                (left_ok, false)
+            }
+        }
+
+        AstNode::Pipeline(cmds) => {
+            if cmds.is_empty() { return (false, false); }
+            if cmds.len() == 1 {
+                return execute_node(&AstNode::SimpleCommand(cmds[0].clone()), is_background);
+            }
+
+            let mut children: Vec<std::process::Child> = Vec::new();
+            let mut prev_stdout: Option<std::process::ChildStdout> = None;
+
+            for (i, cmd) in cmds.iter().enumerate() {
+                let is_last = i == cmds.len() - 1;
+                let mut proc = std::process::Command::new(&cmd.name);
+                proc.args(&cmd.args);
+
+                if let Some(pipe_in) = prev_stdout.take() {
+                    proc.stdin(Stdio::from(pipe_in));
+                }
+
+                if !is_last {
+                    proc.stdout(Stdio::piped());
+                }
+
+                match proc.spawn() {
+                    Ok(mut child) => {
+                        prev_stdout = child.stdout.take();
+                        children.push(child);
+                    }
+                    Err(e) => {
+                        eprintln!("{}: {}", cmd.name, e);
+                        for mut c in children { let _ = c.kill(); let _ = c.wait(); }
+                        return (false, false);
+                    }
+                }
+            }
+
+            // Reap all but the last; the last child's status is the pipeline's.
+            let last = children.pop().unwrap();
+            for mut c in children { let _ = c.wait(); }
+            match last.wait_with_output() {
+                Ok(out) => (out.status.success(), false),
+                Err(e) => { eprintln!("pipeline wait: {}", e); (false, false) }
+            }
+        }
+    }
+}
+
+fn ast_last_cmd_name(node: &AstNode) -> Option<&str> {
+    match node {
+        AstNode::SimpleCommand(cmd) => Some(&cmd.name),
+        AstNode::Pipeline(cmds) => cmds.last().map(|c| c.name.as_str()),
+        AstNode::LogicalOp { right, .. } => ast_last_cmd_name(right),
+    }
+}
+
 pub fn execute(chunk: Vec<String>) -> bool {
     let command_line = chunk.join(" ");
 
-    if let Some(mut parsed_cmd) = parser::parse(chunk.clone()) {
+    if let Some(mut parsed_node) = parser::parse_ast(chunk.clone()) {
         let mut is_background = false;
 
-        if parsed_cmd.args.last().map(|s| s.as_str()) == Some("&") {
-            parsed_cmd.args.pop();
+        // Check if the very last command in the tree ends with "&" and pop it.
+        let needs_bg_strip = match &parsed_node {
+            AstNode::SimpleCommand(cmd) => cmd.args.last().map(|s| s.as_str()) == Some("&"),
+            AstNode::Pipeline(cmds) => cmds.last().and_then(|c| c.args.last()).map(|s| s.as_str()) == Some("&"),
+            AstNode::LogicalOp { .. } => false,
+        };
+        if needs_bg_strip {
             is_background = true;
+            match &mut parsed_node {
+                AstNode::SimpleCommand(cmd) => { cmd.args.pop(); }
+                AstNode::Pipeline(cmds) => { if let Some(last) = cmds.last_mut() { last.args.pop(); } }
+                AstNode::LogicalOp { .. } => {}
+            }
         }
 
-        parsed_cmd.args = expand_args(&parsed_cmd.args);
+        expand_ast_args(&mut parsed_node);
 
-        let assessment = analyze_command(&parsed_cmd);
+        let assessment = analyze_ast(&parsed_node);
 
         let risk_label = match assessment.level {
-            RiskLevel::Safe => "\x1b[32mSAFE\x1b[0m",
+            RiskLevel::Safe            => "\x1b[32mSAFE\x1b[0m",
             RiskLevel::ShellStateChange => "\x1b[36mSHELL-STATE\x1b[0m",
-            RiskLevel::StateChanging => "\x1b[33mSTATE-CHANGING\x1b[0m",
-            RiskLevel::Destructive => "\x1b[31mDANGEROUS\x1b[0m",
-            RiskLevel::VeryHigh => "\x1b[1;31mVERY HIGH\x1b[0m",
-            RiskLevel::Unknown => "\x1b[35mUNKNOWN\x1b[0m",
+            RiskLevel::StateChanging   => "\x1b[33mSTATE-CHANGING\x1b[0m",
+            RiskLevel::Destructive     => "\x1b[31mDANGEROUS\x1b[0m",
+            RiskLevel::VeryHigh        => "\x1b[1;31mVERY HIGH\x1b[0m",
+            RiskLevel::Unknown         => "\x1b[35mUNKNOWN\x1b[0m",
         };
 
-        let is_meta_command = matches!(parsed_cmd.name.as_str(), "undo" | "redo" | "transactions" | "history" | "exit" | "purge");
+        let is_meta_command = ast_last_cmd_name(&parsed_node)
+            .map(|n| matches!(n, "undo" | "redo" | "transactions" | "history" | "exit" | "purge"))
+            .unwrap_or(false);
 
         if !is_meta_command {
             println!("[CHRONOS] Assessed Risk: {} (Score: {}, Confidence: {}%)",
@@ -90,7 +250,7 @@ pub fn execute(chunk: Vec<String>) -> bool {
             || assessment.level == RiskLevel::Destructive
             || assessment.level == RiskLevel::VeryHigh
         {
-            targets = track_targets(&parsed_cmd);
+            targets = track_ast_targets(&parsed_node);
             if !targets.is_empty() && !is_meta_command {
                 println!("[CHRONOS] Tracking Filesystem Targets:");
                 for target in &targets {
@@ -204,43 +364,7 @@ pub fn execute(chunk: Vec<String>) -> bool {
             None
         };
 
-        match &parsed_cmd.stdout {
-            Redirect::None => {}
-            Redirect::Overwrite(path) => { let _ = File::create(path); }
-            Redirect::Append(path) => { let _ = OpenOptions::new().create(true).append(true).open(path); }
-        }
-
-        match &parsed_cmd.stderr {
-            Redirect::None => {}
-            Redirect::Overwrite(path) => { let _ = File::create(path); }
-            Redirect::Append(path) => { let _ = OpenOptions::new().create(true).append(true).open(path); }
-        }
-
-        let status = builtins::execute(&parsed_cmd.name, &parsed_cmd.args, &parsed_cmd.stdout);
-
-        let mut execution_success = true;
-
-        if status == BuiltinStatus::NotHandled {
-            if builtins::find_executable(&parsed_cmd.name).is_some() {
-                execution_success = if is_background {
-                    process::run_background(&parsed_cmd.name, &parsed_cmd.args, &parsed_cmd.stdout, &parsed_cmd.stderr)
-                } else {
-                    process::run_external(&parsed_cmd.name, &parsed_cmd.args, &parsed_cmd.stdout, &parsed_cmd.stderr)
-                };
-            } else {
-                execution_success = false;
-                let error_msg = format!("{}: command not found\n", parsed_cmd.name);
-                match &parsed_cmd.stderr {
-                    Redirect::None => eprint!("{}", error_msg),
-                    Redirect::Overwrite(path) => {
-                        if let Ok(mut f) = File::create(path) { let _ = f.write_all(error_msg.as_bytes()); }
-                    }
-                    Redirect::Append(path) => {
-                        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) { let _ = f.write_all(error_msg.as_bytes()); }
-                    }
-                }
-            }
-        }
+        let (execution_success, should_exit) = execute_node(&parsed_node, is_background);
 
         if let Some(mut tx) = active_tx {
             if execution_success {
@@ -253,9 +377,8 @@ pub fn execute(chunk: Vec<String>) -> bool {
             record_transaction(tx);
         }
 
-        match status {
-            BuiltinStatus::Exit => return true,
-            _ => return false,
+        if should_exit {
+            return true;
         }
     }
     false

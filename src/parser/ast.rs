@@ -15,9 +15,9 @@ pub struct Command {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Operator {
-    And,  // &&
-    Or,   // ||
-    Semi, // ;
+    And,  
+    Or,
+    Semi,
 }
 
 #[derive(Debug, Clone)]

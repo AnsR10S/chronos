@@ -44,7 +44,6 @@ pub use parse as parse_single_command;
 
 use crate::parser::ast::{AstNode, Operator};
 
-// Entry point: converts a flat token stream into a recursive `AstNode` tree.
 pub fn parse_ast(tokens: Vec<String>) -> Option<AstNode> {
     if tokens.is_empty() {
         return None;
@@ -52,7 +51,6 @@ pub fn parse_ast(tokens: Vec<String>) -> Option<AstNode> {
     parse_semi(&tokens)
 }
 
-// Level 0 (lowest): splits on `;`
 fn parse_semi(tokens: &[String]) -> Option<AstNode> {
     split_on(tokens, &[";"], |op_str| match op_str {
         ";" => Operator::Semi,
@@ -60,19 +58,15 @@ fn parse_semi(tokens: &[String]) -> Option<AstNode> {
     }, parse_or)
 }
 
-// Level 1: splits on `||`
 fn parse_or(tokens: &[String]) -> Option<AstNode> {
     split_on(tokens, &["||"], |_| Operator::Or, parse_and)
 }
 
-// Level 2: splits on `&&`
 fn parse_and(tokens: &[String]) -> Option<AstNode> {
     split_on(tokens, &["&&"], |_| Operator::And, parse_pipe)
 }
 
-// Level 3 (highest): splits on `|` but not `||`.
 fn parse_pipe(tokens: &[String]) -> Option<AstNode> {
-    // Collect segment indices separated by bare `|` (not `||`).
     let mut segments: Vec<&[String]> = Vec::new();
     let mut start = 0;
 
